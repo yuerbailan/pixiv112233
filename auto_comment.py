@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Pixiv 画师新作自动抢评论。"""
+"""Pixiv 画师新作自动抢评论（GitHub Actions 版）。"""
 
 from __future__ import annotations
 
@@ -15,9 +15,16 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from pixivkit import PixivError, WebPixivAPI
 from pixivkit.web_client import WebClient
 
-# 要监控的画师 id。多个用英文逗号隔开，例如 "34931308,12345678"
+# 要监控的画师 id。多个用英文逗号隔开
 ARTIST_IDS_DEFAULT = "34931308"
-DEFAULT_COMMENTS = ["前排", "好耶", "！！！"]
+
+# 默认评论池，会按顺序循环发
+DEFAULT_COMMENTS = ["好耶", "！！！", "来了"]
+
+# 只有作品简介里包含下面任意一个关键词，才会去评论。
+# 多个关键词用英文逗号隔开；设为空字符串 "" 表示不筛选（每个新作品都评论）。
+DESC_KEYWORDS_DEFAULT = "前三"
+
 DEFAULT_STATE_FILE = "seen_posts.json"
 STATE_VERSION = 2
 
@@ -156,6 +163,17 @@ def parse_comments(raw: Optional[str]) -> List[str]:
     return items or list(DEFAULT_COMMENTS)
 
 
+def parse_keywords(raw: Optional[str]) -> List[str]:
+    """解析简介关键词。空串 / None = 不筛选。"""
+    if raw is None:
+        return []
+    s = str(raw).replace("，", ",").strip()
+    if not s:
+        return []
+    items = [x.strip() for x in s.split(",")]
+    return [x for x in items if x]
+
+
 def next_comment(state: Dict[str, Any], comments: List[str]) -> Tuple[str, int]:
     idx = int(state.get("comment_index", 0)) % len(comments)
     return comments[idx], (idx + 1) % len(comments)
@@ -215,15 +233,44 @@ def fetch_artist_works(api: WebPixivAPI, artist_id: str, pages: int) -> List[Dic
                 info.setdefault("id", pid)
                 details.append(info)
 
-    details.sort(key=lambda d: str(d.get("createDate") or ""), reverse=True)
+    details.sort(key=lambda d: str(d.get("createDate") or d.get("create_date") or ""), reverse=True)
     log(f"画师 {artist_id}：共 {len(ids)} 个作品，本次检查最新 {len(details)} 个。")
     return details
+
+
+def fetch_illust_description(api: WebPixivAPI, illust_id: int) -> str:
+    """拉单个作品详情，返回简介文本（已去掉 HTML 标签）。"""
+    try:
+        resp = api.illust.get_detail(illust_id)
+    except Exception as exc:
+        raise RuntimeError(f"获取简介失败：{exc}") from exc
+
+    if getattr(resp, "error", True):
+        raise RuntimeError(f"详情接口返回错误：{getattr(resp, 'message', '')}")
+
+    body = getattr(resp, "body", {}) or {}
+    raw = body.get("description") or ""
+    text = re.sub(r"<[^>]+>", " ", str(raw))
+    text = text.replace("&nbsp;", " ").replace("&amp;", "&")
+    return text
+
+
+def match_keywords(text: str, keywords: List[str]) -> Optional[str]:
+    """返回命中的关键词；keywords 为空表示不过滤（返回空串表示放行）。"""
+    if not keywords:
+        return ""
+    low = (text or "").lower()
+    for kw in keywords:
+        if kw.lower() in low:
+            return kw
+    return None
 
 
 def post_comment(api: WebPixivAPI, illust_id: int, user_id: str, text: str, dry_run: bool) -> None:
     if dry_run:
         log(f"[DRY_RUN] 跳过实际评论：illust_id={illust_id} text={text!r}")
         return
+
     try:
         resp = api.comment.post_illust_comment(illust_id, user_id, comment=text)
     except PixivError as exc:
@@ -233,7 +280,9 @@ def post_comment(api: WebPixivAPI, illust_id: int, user_id: str, text: str, dry_
 
     payload = resp if isinstance(resp, dict) else {}
     if payload.get("error"):
-        raise RuntimeError(f"Pixiv 拒绝评论：{json.dumps(payload, ensure_ascii=False)[:300]}")
+        raise RuntimeError(
+            f"Pixiv 拒绝评论：{json.dumps(payload, ensure_ascii=False)[:300]}"
+        )
     cid = (payload.get("body") or {}).get("comment_id", "?")
     log(f"评论成功：illust_id={illust_id} text={text!r} comment_id={cid}")
 
@@ -254,7 +303,10 @@ def run() -> int:
         return 2
 
     comments = parse_comments(os.getenv("COMMENT_TEXT"))
+    kw_env = os.getenv("DESC_KEYWORDS")
+    keywords = parse_keywords(kw_env if kw_env is not None else DESC_KEYWORDS_DEFAULT)
     log(f"监控画师：{', '.join(artists)}；评论池：{comments}；DRY_RUN={dry_run}")
+    log(f"简介关键词筛选：{keywords if keywords else '不筛选（每个新作品都评论）'}")
 
     try:
         api = build_web_api(php_session_id)
@@ -282,6 +334,7 @@ def run() -> int:
 
         ids = [int(w["id"]) for w in works if str(w.get("id", "")).isdigit()]
 
+        # 首次运行：只记录，不评论
         if first_run and not state.get("initialized"):
             mark_seen(state, artist_id, ids)
             state_dirty = True
@@ -303,6 +356,23 @@ def run() -> int:
             if commented >= MAX_NEW_PER_RUN:
                 log(f"[INFO] 已达单次上限 {MAX_NEW_PER_RUN} 条，剩下的下次运行处理。")
                 break
+
+            # ---------- 简介关键词筛选 ----------
+            if keywords:
+                try:
+                    desc = fetch_illust_description(api, pid)
+                except Exception as exc:
+                    log(f"[WARN] illust_id={pid} 简介获取失败，跳过本次：{exc}")
+                    continue
+
+                hit = match_keywords(desc, keywords)
+                if hit is None:
+                    log(f"[SKIP] illust_id={pid} 《{title}》 简介未命中 {keywords}，不评论")
+                    mark_seen(state, artist_id, [pid])
+                    state_dirty = True
+                    time.sleep(1)
+                    continue
+                log(f"[HIT] illust_id={pid} 《{title}》 简介命中「{hit}」")
 
             text, new_idx = next_comment(state, comments)
             try:
@@ -331,9 +401,22 @@ def run() -> int:
     return 0
 
 
+def main() -> int:
+    argv = sys.argv[1:]
+    if argv and argv[0] in {"--setup", "setup", "--login"}:
+        from setup_login import run_setup
+
+        return run_setup()
+    if argv and argv[0] in {"--check", "check"}:
+        api = build_web_api((os.getenv("PIXIV_PHPSESSID") or "").strip())
+        log(f"会话正常，user_id={api.user_id}")
+        return 0
+    return run()
+
+
 if __name__ == "__main__":
     try:
-        sys.exit(run())
+        sys.exit(main())
     except SystemExit:
         raise
     except KeyboardInterrupt:
